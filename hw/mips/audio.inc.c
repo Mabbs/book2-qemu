@@ -253,13 +253,21 @@ static void book2_aic_tick(void *opaque)
 }
 
 /* DMA bank1 channel1 uses req24, fixed DR destination, one sample per bus beat.
- * writes is transfer-unit bytes / destination beat width, NOT raw byte count. */
+ * writes is transfer-unit bytes / destination beat width, NOT raw byte count.
+ *
+ * No sample-clock advance here.  This runs inside the DMAC's service, where
+ * a DMA request made by book2_aic_advance() cannot be honoured: advancing
+ * drained the FIFO past what it held and recorded an underrun in the middle
+ * of a transfer.  The firmware's driver takes TUR on an enabled channel for
+ * a stuck one, restarts it with the next buffer and never learns that the
+ * restarted transfers finished, so its player waited for them for good.  The
+ * clock is advanced by the AIC's own tick and register accesses only.
+ */
 static bool book2_aic_dma_ready(DeviceState *dev, unsigned writes)
 {
     Book2AicState *s = BOOK2_AIC(dev);
-    unsigned threshold;
-    book2_aic_advance(s);
-    threshold = (B2A_R(s, B2A_FR) >> 8) & 15;
+    unsigned threshold = (B2A_R(s, B2A_FR) >> 8) & 15;
+
     return (B2A_R(s, B2A_FR) & 1) && (B2A_R(s, B2A_CR) & B2A_TDMS) &&
            s->fifo_count <= threshold && writes <= B2A_FIFO - s->fifo_count;
 }
