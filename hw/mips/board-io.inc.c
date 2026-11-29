@@ -42,6 +42,17 @@ static const uint8_t book2_key_code[BOOK2_MATRIX_KEYS + BOOK2_DIRECT_KEYS] = {
     0x2b, 0x35, 0x28, 0x39, 0x31, 0x77, 0x69, 0x6c, 0x6a, 0x1c, 0x6f,
     0x2a, 0x61, 0x70,
 };
+/*
+ * Host keys with no key of their own on the device press the device key that
+ * does the same job.  The device key coded 0x6f erases the character before
+ * the cursor: the host Delete key carries that number and already reaches it,
+ * and a PC Backspace reaches it through this table.
+ */
+static const struct {
+    uint8_t host, device;
+} book2_key_alias[] = {
+    {0x0e, 0x6f},
+};
 
 struct Book2GpioState {
     SysBusDevice parent_obj;
@@ -174,8 +185,15 @@ static void book2_gpio_key(DeviceState *dev, QemuConsole *src,
     if (evt->type != INPUT_EVENT_KIND_KEY) {
         return;
     }
+    unsigned key = evt->key.key;
+
+    for (unsigned a = 0; a < ARRAY_SIZE(book2_key_alias); a++) {
+        if (book2_key_alias[a].host == key) {
+            key = book2_key_alias[a].device;
+        }
+    }
     for (unsigned i = 0; i < ARRAY_SIZE(book2_key_code); i++) {
-        if (book2_key_code[i] != evt->key.key) {
+        if (book2_key_code[i] != key) {
             continue;
         }
         if (evt->key.down) {

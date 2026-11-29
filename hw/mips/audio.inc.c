@@ -47,6 +47,9 @@ struct Book2AicState {
     uint64_t sample_fraction;
     int64_t last_ns;
     unsigned rate;
+    uint32_t jitter_ms;        /* host lead to keep queued, in milliseconds */
+    unsigned jitter_frames;    /* the same as stereo frames at the codec rate */
+    uint64_t owed;             /* sample-clock frames still waiting for the FIFO */
     bool advancing;
     DeviceState *dmac;
 };
@@ -157,6 +160,61 @@ static int16_t book2_aic_pop_sample(Book2AicState *s, unsigned channel)
     return sample;
 }
 
+/*
+ * Move up to `frames` from the FIFO to the host stream, asking the DMAC for
+ * more whenever the FIFO falls to its threshold.  `due` of them are owed to
+ * the sample clock, the rest is a lead taken ahead of it.  Without a lead the
+ * clock does not wait: an empty FIFO yields the underrun value.  With one the
+ * move stops as soon as the FIFO runs dry, recording an underrun only when
+ * samples were due, and the caller decides how long the host can still play
+ * without those frames.  Returns frames moved.
+ */
+static unsigned book2_aic_emit(Book2AicState *s, bool mono, uint64_t frames,
+                               uint64_t due)
+{
+    unsigned threshold = (B2A_R(s, B2A_FR) >> 8) & 15;
+    unsigned need = mono ? 1u : 2u;
+    unsigned done;
+
+    for (done = 0; done < frames; done++) {
+        int16_t l, r;
+
+        if (s->jitter_frames && s->fifo_count < need && s->dmac) {
+            book2_dma_request(s->dmac);
+        }
+        if (s->jitter_frames && !s->fifo_count) {
+            /*
+             * With a lead the clock waits for the driver rather than pads.
+             * Only an empty FIFO stops the move: a lone sample is still
+             * taken, with an underrun partner, so that the left and right
+             * channels stay aligned.
+             */
+            if (done < due) {
+                B2A_R(s, B2A_SR) |= B2A_TUR;
+            }
+            break;
+        }
+        l = book2_aic_pop_sample(s, 0);
+        r = mono ? l : book2_aic_pop_sample(s, 1);
+        if (book2_aic_codec_muted(s)) {
+            l = r = 0;
+        }
+        book2_aic_queue_frame(s, l, r);
+        /*
+         * Falling to the threshold asserts the AIC's DMA request and the
+         * DMAC refills the FIFO at once.  Waiting for the periodic service
+         * timer instead leaves TFS readable through most of the playback,
+         * and the firmware driver takes TFS as leave to reprogram a
+         * running channel with the next buffer, which aborts the
+         * transfer in progress.
+         */
+        if (s->dmac && s->fifo_count <= threshold) {
+            book2_dma_request(s->dmac);
+        }
+    }
+    return done;
+}
+
 static void book2_aic_advance(Book2AicState *s)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -169,6 +227,7 @@ static void book2_aic_advance(Book2AicState *s)
     if (!book2_aic_playing(s)) {
         s->last_ns = now;
         s->sample_fraction = 0;
+        s->owed = 0;
         s->advancing = false;
         return;
     }
@@ -176,41 +235,63 @@ static void book2_aic_advance(Book2AicState *s)
     /*
      * Only advance the sampling reference by the time actually consumed.
      * Folding the leftover sub-sample remainder into sample_fraction while
-     * also moving last_ns to "now" would discard it; when the DMA engine
-     * polls this function very frequently (every transfer unit) the elapsed
-     * time per call is far below one sample period, so the FIFO would never
-     * be drained and the guest would spin forever refilling it.
+     * also moving last_ns to "now" would discard it; when this runs very
+     * frequently the elapsed time per call is far below one sample period, so
+     * the FIFO would never be drained and the guest would spin forever
+     * refilling it.
      */
     scaled = (elapsed % NANOSECONDS_PER_SECOND) * s->rate + s->sample_fraction;
     frames = (elapsed / NANOSECONDS_PER_SECOND) * s->rate +
              scaled / NANOSECONDS_PER_SECOND;
     s->sample_fraction = scaled % NANOSECONDS_PER_SECOND;
     s->last_ns = now - (int64_t)(s->sample_fraction / s->rate);
-    /* Bound backend work after very large virtual-time jumps. The FIFO is
-     * nevertheless fully drained, and underrun is recorded. */
+    /* Bound backend work after very large virtual-time jumps. */
     frames = MIN(frames, B2A_PCM_SIZE / 4);
+    if (!s->jitter_frames) {
+        book2_aic_emit(s, mono, frames, frames);
+        book2_aic_update_irq(s);
+        s->advancing = false;
+        return;
+    }
+    /*
+     * Keep the host jitter-ms ahead of the sample clock.  Handing frames
+     * over exactly as the clock produces them leaves the host sink playing
+     * right behind the write cursor, where every late timer tick or late DMA
+     * re-arm drains it.  When the FIFO runs dry the frames that could not be
+     * handed over are owed instead of replaced by silence: the host plays
+     * from its lead while the driver catches up, and gets the real samples
+     * late but in place.
+     */
     {
-        unsigned threshold = (B2A_R(s, B2A_FR) >> 8) & 15;
+        uint64_t wanted = MIN(frames + s->owed, B2A_PCM_SIZE / 4);
+        unsigned lead = s->jitter_frames;
+        unsigned moved;
 
-        for (uint64_t i = 0; i < frames; i++) {
+        s->owed = 0;
+        frames = wanted + (lead * 4 > s->pcm_count ? lead - s->pcm_count / 4 : 0);
+        frames = MIN(frames, (B2A_PCM_SIZE - s->pcm_count) / 4);
+        moved = book2_aic_emit(s, mono, frames, wanted);
+        s->owed = wanted - MIN(wanted, moved);
+    }
+    if (s->owed && s->pcm_count / 4 < s->rate / 100) {
+        /*
+         * The driver has not caught up and the host is down to its last
+         * 10 ms.  Give the waiting time its underrun samples, as an empty
+         * FIFO would have, so that the stream keeps moving; leaving the host
+         * with nothing makes it replay what it already holds.
+         */
+        unsigned silence = MIN(s->owed, (B2A_PCM_SIZE - s->pcm_count) / 4);
+
+        for (unsigned i = 0; i < silence; i++) {
             int16_t l = book2_aic_pop_sample(s, 0);
             int16_t r = mono ? l : book2_aic_pop_sample(s, 1);
+
             if (book2_aic_codec_muted(s)) {
                 l = r = 0;
             }
             book2_aic_queue_frame(s, l, r);
-            /*
-             * Falling to the threshold asserts the AIC's DMA request and the
-             * DMAC refills the FIFO at once.  Waiting for the periodic service
-             * timer instead leaves TFS readable through most of the playback,
-             * and the firmware driver takes TFS as leave to reprogram a
-             * running channel with the next buffer, which aborts the
-             * transfer in progress.
-             */
-            if (s->dmac && s->fifo_count <= threshold) {
-                book2_dma_request(s->dmac);
-            }
         }
+        s->owed -= silence;
     }
     book2_aic_update_irq(s);
     s->advancing = false;
@@ -230,8 +311,10 @@ static void book2_aic_reconfigure(Book2AicState *s)
                                      s, book2_aic_backend_callback, &as);
         s->pcm_head = s->pcm_count = 0;
         s->sample_fraction = 0;
+        s->owed = 0;
     }
     s->rate = rate;
+    s->jitter_frames = (uint64_t)rate * s->jitter_ms / 1000;
     if (s->voice) {
         audio_be_set_active_out(s->audio_be, s->voice, book2_aic_playing(s));
     }
@@ -253,13 +336,21 @@ static void book2_aic_tick(void *opaque)
 }
 
 /* DMA bank1 channel1 uses req24, fixed DR destination, one sample per bus beat.
- * writes is transfer-unit bytes / destination beat width, NOT raw byte count. */
+ * writes is transfer-unit bytes / destination beat width, NOT raw byte count.
+ *
+ * No sample-clock advance here.  This runs inside the DMAC's service, where
+ * a DMA request made by book2_aic_advance() cannot be honoured: advancing
+ * drained the FIFO past what it held and recorded an underrun in the middle
+ * of a transfer.  The firmware's driver takes TUR on an enabled channel for
+ * a stuck one, restarts it with the next buffer and never learns that the
+ * restarted transfers finished, so its player waited for them for good.  The
+ * clock is advanced by the AIC's own tick and register accesses only.
+ */
 static bool book2_aic_dma_ready(DeviceState *dev, unsigned writes)
 {
     Book2AicState *s = BOOK2_AIC(dev);
-    unsigned threshold;
-    book2_aic_advance(s);
-    threshold = (B2A_R(s, B2A_FR) >> 8) & 15;
+    unsigned threshold = (B2A_R(s, B2A_FR) >> 8) & 15;
+
     return (B2A_R(s, B2A_FR) & 1) && (B2A_R(s, B2A_CR) & B2A_TDMS) &&
            s->fifo_count <= threshold && writes <= B2A_FIFO - s->fifo_count;
 }
@@ -355,6 +446,7 @@ static void book2_aic_write(void *opaque, hwaddr addr, uint64_t value, unsigned 
         B2A_R(s, off) = val & ~(1u << 3); /* AIC reset pulse */
         if (val & (1u << 3)) {
             s->fifo_head = s->fifo_count = 0;
+            s->owed = 0;
             B2A_R(s, B2A_CR) = 0;
             B2A_R(s, B2A_SR) = 0;
             memset(s->last, 0, sizeof(s->last));
@@ -364,6 +456,7 @@ static void book2_aic_write(void *opaque, hwaddr addr, uint64_t value, unsigned 
         B2A_R(s, off) = val & ~B2A_FLUSH;
         if (val & B2A_FLUSH) {
             s->fifo_head = s->fifo_count = 0;
+            s->owed = 0;
             B2A_R(s, B2A_SR) &= ~B2A_TUR;
         }
         break;
@@ -403,6 +496,7 @@ static void book2_aic_reset(DeviceState *dev)
     B2A_R(s, B2A_CKCFG) = 2;
     s->fifo_head = s->fifo_count = s->pcm_head = s->pcm_count = 0;
     s->sample_fraction = 0;
+    s->owed = 0;
     s->last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     s->rate = 0; /* Force a matching backend voice on the next configuration. */
     book2_aic_update_irq(s);
@@ -435,6 +529,7 @@ static void book2_aic_finalize(Object *obj)
 
 static const Property book2_aic_properties[] = {
     DEFINE_AUDIO_PROPERTIES(Book2AicState, audio_be),
+    DEFINE_PROP_UINT32("jitter-ms", Book2AicState, jitter_ms, 0),
 };
 
 static void book2_aic_class_init(ObjectClass *oc, const void *data)

@@ -70,6 +70,29 @@ static bool book2_dma_own_reg(hwaddr addr)
     return addr >= JZ_DMAC_BASE && addr < JZ_DMAC_BASE + BOOK2_DMA_WINDOW;
 }
 
+/* Size of the largest plain memory-to-memory move made in one go. */
+#define BOOK2_DMA_BLOCK 4096
+
+/*
+ * Whether [addr, addr + len) lies inside ordinary RAM, where one access of
+ * len bytes is the same as any number of smaller ones.
+ */
+static bool book2_dma_plain_ram(hwaddr addr, hwaddr len, bool is_write)
+{
+    MemoryRegion *mr;
+    hwaddr xlat, plen = len;
+    bool plain;
+
+    rcu_read_lock();
+    /* plen comes back clipped to what is left of the region from addr. */
+    mr = address_space_translate(&address_space_memory, addr, &xlat, &plen,
+                                is_write, MEMTXATTRS_UNSPECIFIED);
+    plain = plen == len && memory_access_is_direct(mr, is_write,
+                                                   MEMTXATTRS_UNSPECIFIED);
+    rcu_read_unlock();
+    return plain;
+}
+
 /* A unit contains independent source and destination bus beats. */
 static int book2_dma_run(Book2DmacState *s, unsigned bank, unsigned ch)
 {
@@ -86,7 +109,7 @@ static int book2_dma_run(Book2DmacState *s, unsigned bank, unsigned ch)
     hwaddr src = book2_dma_phys(r[0]), dst = book2_dma_phys(r[1]);
     hwaddr msc = 0;
     bool sai = cmd & BOOK2_DMA_SAI, dai = cmd & BOOK2_DMA_DAI;
-    uint8_t buf[32];
+    uint8_t buf[BOOK2_DMA_BLOCK];
     unsigned done = 0;
     uint32_t status;
 
@@ -135,6 +158,40 @@ static int book2_dma_run(Book2DmacState *s, unsigned bank, unsigned ch)
             }
             if (ldl_le_p(buf) & MSC_STAT_DATA_FIFO_EMPTY) {
                 return 50000; /* Try again after the MSC data timer. */
+            }
+        }
+        if (!msc && req != 24 && sai && dai) {
+            hwaddr len = MIN(r[2], MIN((BOOK2_DMA_BUDGET - done) / unit,
+                                       sizeof(buf) / unit)) * unit;
+
+            /*
+             * Between incrementing addresses a unit has no per-beat side
+             * effect, so a block of ordinary RAM can cross the address space
+             * in one read and one write.  One beat at a time kept the main loop
+             * blocked most of the time while the GUI copied a frame to the
+             * panel, and sound scheduled on that loop came out in bursts.
+             * Overlapping ranges keep the unit-at-a-time order, in which a
+             * written unit is read back as source.
+             */
+            if ((dst + len <= src || src + len <= dst) &&
+                book2_dma_plain_ram(src, len, false) &&
+                book2_dma_plain_ram(dst, len, true)) {
+                if (address_space_rw(&address_space_memory, src,
+                                     MEMTXATTRS_UNSPECIFIED, buf, len,
+                                     false) != MEMTX_OK ||
+                    address_space_rw(&address_space_memory, dst,
+                                     MEMTXATTRS_UNSPECIFIED, buf, len,
+                                     true) != MEMTX_OK) {
+                    status = BOOK2_DMA_AR;
+                    goto finish;
+                }
+                src += len;
+                dst += len;
+                r[0] += len;
+                r[1] += len;
+                r[2] -= len / unit;
+                done += len;
+                continue;
             }
         }
         for (unsigned i = 0; i < unit; i += sw) {
