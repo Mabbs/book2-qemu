@@ -87,7 +87,11 @@ if ($externalArgument) { $machine += ',msc1-image=' + $externalArgument }
 # pointer.  Grab the keyboard automatically when the pointer is over the window.
 $displayOption = $Display
 if ($Display -eq 'gtk') { $displayOption = 'gtk,grab-on-hover=on' }
-$qemuArguments = @('-M', $machine, '-icount', 'shift=auto', '-display', $displayOption,
+# Guest time is the host clock.  -icount ties it to the instruction count
+# instead: the firmware spends most of its time polling registers and in DMA
+# work, so while music plays guest time advances at about a third of real time
+# and the sound comes out in slow, broken bursts.
+$qemuArguments = @('-M', $machine, '-display', $displayOption,
     '-serial', ('file:' + $serialLog), '-monitor', 'none', '-nic', 'none')
 if (!$RtcState) { $RtcState = Join-Path $StageRoot 'book2-rtc.state' }
 $RtcState = [IO.Path]::GetFullPath($RtcState)
@@ -95,7 +99,11 @@ Assert-Ascii $RtcState 'RTC state path'
 if ($RtcState.Contains(',')) { throw 'RTC state path must not contain commas.' }
 $qemuArguments += @('-global', ('book2-rtc.state-file=' + $RtcState))
 if ($Audio -eq 'dsound') {
-    $qemuArguments += @('-audiodev', 'dsound,id=audio0', '-global', 'book2-aic.audiodev=audio0')
+    # A real-time sink must never run dry: the audio engine refills it every ten
+    # milliseconds or so, and a refill that comes late because the main loop is
+    # busy drawing a frame would leave a hole in the sound.  Keep a reserve.
+    $qemuArguments += @('-audiodev', 'dsound,id=audio0', '-global', 'book2-aic.audiodev=audio0',
+        '-global', 'book2-aic.jitter-ms=40')
 } elseif ($Audio -eq 'wav') {
     $qemuArguments += @('-audiodev', ('wav,id=audio0,path=' + (Join-Path $runDirectory 'audio.wav')), '-global', 'book2-aic.audiodev=audio0')
 } else {
