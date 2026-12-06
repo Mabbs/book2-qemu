@@ -171,9 +171,10 @@ qtests_mips = \
   (config_all_devices.has_key('CONFIG_ISA_TESTDEV') ? ['endianness-test'] : []) +            \
   (config_all_devices.has_key('CONFIG_VGA') ? ['display-vga-test'] : [])
 
-qtests_mipsel = qtests_mips
+qtests_book2 = config_all_devices.has_key('CONFIG_BOOK2') ? ['book2-test'] : []
+qtests_mipsel = qtests_mips + qtests_book2
 qtests_mips64 = qtests_mips
-qtests_mips64el = qtests_mips
+qtests_mips64el = qtests_mips + qtests_book2
 
 qtests_ppc = \
   qtests_filter + \

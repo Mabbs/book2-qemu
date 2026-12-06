@@ -16,6 +16,7 @@ typedef struct SdCardModel {
     uint64_t img_size;
     char *img_path;
     bool writable;
+    bool trace;
     bool clk_active;
     bool xfer_pending;
     uint64_t xfer_off;
@@ -91,6 +92,7 @@ static void sd_model_init(SdCardModel *s, const char *image, Error **errp)
         s->img = NULL;
         return;
     }
+    s->trace = getenv("BOOK2_MSC_TRACE") != NULL;
     s->state = 0; /* IDLE; R1 CURRENT_STATE, not SPI idle bit. */
     s->rca = 1;
     s->ocr = 0xC0FF8000;
@@ -231,37 +233,49 @@ static void sd_write_finish(SdCardModel *s)
     s->ireg |= MSC_IREG_DATA_TRAN_DONE | MSC_IREG_PRG_DONE;
 }
 
+static void sd_write_block(SdCardModel *s)
+{
+    if (!s->writable) {
+        sd_data_fail(s, SD_R1_WP_VIOLATION, SD_STAT_CRC_WRITE_ERROR);
+        return;
+    }
+    if (!sd_range(s, s->write_off, sizeof(s->write_buf))) {
+        sd_data_fail(s, SD_R1_OUT_OF_RANGE, SD_STAT_CRC_WRITE_ERROR);
+        return;
+    }
+    if (!sd_seek(s, s->write_off) ||
+        fwrite(s->write_buf, 1, sizeof(s->write_buf), s->img) !=
+            sizeof(s->write_buf) || fflush(s->img) != 0) {
+        sd_data_fail(s, SD_R1_ERROR, SD_STAT_CRC_WRITE_ERROR);
+        return;
+    }
+    s->write_off += sizeof(s->write_buf);
+    s->write_buf_used = 0;
+    if (s->snob) {
+        s->snob--;
+    }
+    if (s->write_count_known && --s->write_blocks_remaining == 0) {
+        sd_write_finish(s);
+    }
+}
+
 static void sd_write_txfifo(SdCardModel *s, uint32_t val, unsigned nbytes)
 {
     if (!s->write_active || s->cmd_pending || nbytes > 4) {
         return;
     }
+    if (nbytes == 4 && s->write_buf_used <= sizeof(s->write_buf) - 4) {
+        stl_le_p(s->write_buf + s->write_buf_used, val);
+        s->write_buf_used += 4;
+        if (s->write_buf_used == sizeof(s->write_buf)) {
+            sd_write_block(s);
+        }
+        return;
+    }
     for (unsigned k = 0; k < nbytes && s->write_active; k++) {
         s->write_buf[s->write_buf_used++] = val >> (8 * k);
-        if (s->write_buf_used != sizeof(s->write_buf)) {
-            continue;
-        }
-        if (!s->writable) {
-            sd_data_fail(s, SD_R1_WP_VIOLATION, SD_STAT_CRC_WRITE_ERROR);
-            break;
-        }
-        if (!sd_range(s, s->write_off, sizeof(s->write_buf))) {
-            sd_data_fail(s, SD_R1_OUT_OF_RANGE, SD_STAT_CRC_WRITE_ERROR);
-            break;
-        }
-        if (!sd_seek(s, s->write_off) ||
-            fwrite(s->write_buf, 1, sizeof(s->write_buf), s->img) !=
-                sizeof(s->write_buf) || fflush(s->img) != 0) {
-            sd_data_fail(s, SD_R1_ERROR, SD_STAT_CRC_WRITE_ERROR);
-            break;
-        }
-        s->write_off += sizeof(s->write_buf);
-        s->write_buf_used = 0;
-        if (s->snob) {
-            s->snob--;
-        }
-        if (s->write_count_known && --s->write_blocks_remaining == 0) {
-            sd_write_finish(s);
+        if (s->write_buf_used == sizeof(s->write_buf)) {
+            sd_write_block(s);
         }
     }
 }
@@ -534,13 +548,18 @@ static uint32_t sd_read_rxfifo(SdCardModel *s, unsigned nbytes)
     if (s->xfer_pending || s->write_active || nbytes > 4) {
         return val;
     }
-    if (getenv("BOOK2_MSC_TRACE")) {
+    if (s->trace) {
         fprintf(stderr, "msc-rxfifo read n=%u pos=%zu len=%zu\n",
                 nbytes, s->data_pos, s->data_len);
     }
-    for (unsigned k = 0; k < nbytes; k++) {
-        if (s->data_pos < s->data_len) {
-            val |= (uint32_t)s->data[s->data_pos++] << (8 * k);
+    if (nbytes == 4 && s->data_pos + 4 <= s->data_len) {
+        val = ldl_le_p(s->data + s->data_pos);
+        s->data_pos += 4;
+    } else {
+        for (unsigned k = 0; k < nbytes; k++) {
+            if (s->data_pos < s->data_len) {
+                val |= (uint32_t)s->data[s->data_pos++] << (8 * k);
+            }
         }
     }
     if (s->data_len && s->data_pos >= s->data_len) {
@@ -824,7 +843,7 @@ static void book2_msc_write(void *opaque, hwaddr addr, uint64_t val,
         s->card.imask = (uint16_t)val;
         break;
     case MSC_IREG:                          /* write-1-to-clear */
-        if (getenv("BOOK2_MSC_TRACE")) {
+        if (s->card.trace) {
             fprintf(stderr, "msc-ireg w1c 0x%04x (before 0x%04x)\n",
                     (unsigned)(uint16_t)val, s->card.ireg);
         }
@@ -924,4 +943,3 @@ static const TypeInfo book2_msc_info = {
     .instance_size = sizeof(Book2MscState),
     .class_init = book2_msc_class_init,
 };
-

@@ -43,6 +43,7 @@ CI 生成的三个运行包都是自包含的，目标机器不需要安装 MSYS
 - 图标需要先单击选中，再双击打开。
 - 应用窗口或弹窗需要分别关闭；课程表等应用可能再打开编辑弹窗。
 - 键盘输入前先把鼠标移入 QEMU 窗口。
+- 在 macOS 上使用 SDL 时，如果单击窗口后客机光标仍不动，请用 `-display sdl,show-cursor=on` 重新启动。单击窗口捕获鼠标，按 Control–Option–G 释放。此模式下两个指针可能同时可见，点击位置以客机的白色箭头为准。
 - 词典等文本框可直接输入字母和数字；字母默认小写，按住 Shift 输入大写，退格键删除光标前一个字符。
 - 首次进入系统设置后可点击音量条听到固件自带的测试音。
 
@@ -69,6 +70,20 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
 `hw/mips` 中已包含 Book2 机器和全部外设模型，Kconfig 与 meson.build 已注册 `book2.c`；无需再向源码树复制或同步文件。
+
+在 macOS 或 Linux 上，可用 Pixman 构建 `mipsel-softmmu`，运行 INTC、MSC 和 LCD 回归测试。测试使用临时镜像，不需要原始固件。
+
+```sh
+./configure --target-list=mipsel-softmmu --enable-pixman --disable-docs
+ninja -C build qemu-system-mipsel tests/qtest/book2-test
+build/pyvenv/bin/meson test -C build qtest-mipsel/book2-test --print-errorlogs
+```
+
+对照测试 LCD 刷新时，使用相同配置分别编译基线和候选版本，再运行以下命令。脚本在暂停客机的情况下交替测量 800×480 RGB565 画面的静止刷新和单像素变化，计时包含 QMP 往返。
+
+```sh
+python3 tools/bench_book2_lcd.py <基线-qemu-system-mipsel> <候选-qemu-system-mipsel>
+```
 
 从原始资源生成系统镜像：
 

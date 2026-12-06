@@ -31,6 +31,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(Book2LcdState, BOOK2_LCD)
 #define B2LCD_BGC       0x10c
 #define B2LCD_KEY(n)    (0x110 + (n) * 4)
 #define B2LCD_ALPHA     0x118
+#define B2LCD_KEYEN     (1u << 31)
+#define B2LCD_KEYMD     (1u << 30)
 #define B2LCD_ALPHAEN   (1u << 2)  /* OSDC: enable alpha blending */
 #define B2LCD_ALPHAMD   (1u << 1)  /* OSDC: per-pixel alpha instead of ALPHA */
 #define B2LCD_XYP(n)    (0x120 + (n) * 4)
@@ -63,6 +65,19 @@ typedef struct Book2LcdDma {
     bool valid;
 } Book2LcdDma;
 
+typedef struct Book2LcdPlane {
+    uint32_t addr, fmt, rgb555, key;
+    unsigned x, y, width, rows;
+    size_t rowbytes, stride;
+} Book2LcdPlane;
+
+typedef struct Book2LcdScanout {
+    Book2LcdPlane plane[2];
+    uint32_t bg, alpha, osdc, endian;
+    unsigned width, height;
+    uint16_t palette[256];
+} Book2LcdScanout;
+
 struct Book2LcdState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
@@ -80,6 +95,12 @@ struct Book2LcdState {
     uint32_t *frame_snapshot;
     size_t frame_snapshot_size;
     bool frame_snapshot_valid;
+    /* Raw DMA input cache, only used when both active planes are in RAM. */
+    DisplaySurface *scanout_surface;
+    Book2LcdScanout scanout;
+    uint8_t *scanout_pixels[2];
+    size_t scanout_capacity[2];
+    bool scanout_valid;
 };
 
 static bool book2_lcd_running(Book2LcdState *s)
@@ -236,20 +257,10 @@ static uint32_t book2_lcd_pixel(Book2LcdState *s, const uint8_t *p,
  * transparent and 0xff for solid).  With OSDC.ALPHAMD set the alpha comes
  * from the pixel itself; otherwise the global ALPHA register applies.
  */
-static uint32_t book2_lcd_pixel_alpha(Book2LcdState *s, const uint8_t *p,
-                                      unsigned x, unsigned fmt, bool rgb555,
-                                      uint32_t osdc)
+static unsigned book2_lcd_pixel_alpha(const uint8_t *p, unsigned x,
+                                      unsigned fmt)
 {
-    uint32_t word;
-
-    if (fmt != 5) {
-        return 255;
-    }
-    word = ldl_le_p(p + x * 4);
-    if (!(osdc & B2LCD_ALPHAMD)) {
-        return 255; /* Global ALPHA path is applied by the caller. */
-    }
-    return word >> 24;
+    return fmt == 5 ? p[x * 4 + 3] : 255;
 }
 
 
@@ -268,8 +279,8 @@ static bool book2_lcd_geometry(Book2LcdState *s, unsigned *w, unsigned *h)
     return true;
 }
 
-static void book2_lcd_draw_channel(Book2LcdState *s, unsigned n,
-                                  DisplaySurface *surf, unsigned pw, unsigned ph)
+static void book2_lcd_plane(Book2LcdState *s, unsigned n,
+                            unsigned pw, unsigned ph, Book2LcdPlane *p)
 {
     Book2LcdDma *d = &s->dma[n];
     uint32_t osdc = B2LCD_R(s, B2LCD_OSDC);
@@ -282,11 +293,9 @@ static void book2_lcd_draw_channel(Book2LcdState *s, unsigned n,
     unsigned dx = xy & 0xffff, dy = xy >> 16;
     unsigned w = (osdc & 1) && (ds & 0xffff) ? ds & 0xffff : pw;
     unsigned h = (osdc & 1) && (ds >> 16) ? ds >> 16 : ph;
-    size_t rowbytes, stride, remaining;
-    uint32_t key = B2LCD_R(s, B2LCD_KEY(n));
-    bool blend = (osdc & B2LCD_ALPHAEN) != 0;
-    unsigned alpha = blend ? (B2LCD_R(s, B2LCD_ALPHA) & 255) : 255;
-    unsigned bpp, y, x;
+    size_t rowbytes, stride;
+    uint32_t addr = d->addr & 0x1fffffff;
+    unsigned bpp, rows;
 
     if (!d->valid || !book2_lcd_channel_on(s, n) || fmt > 5 ||
         w > B2LCD_MAX_DIM || h > B2LCD_MAX_DIM || dx >= pw || dy >= ph) {
@@ -305,41 +314,148 @@ static void book2_lcd_draw_channel(Book2LcdState *s, unsigned n,
         return;
     }
     stride = rowbytes + (size_t)d->offsize * 4;
-    remaining = (size_t)(d->cmd & B2LCD_LEN) * 4;
+    rows = MIN(h, ph - dy);
+    rows = MIN(rows, ((size_t)(d->cmd & B2LCD_LEN) * 4) / rowbytes);
+    if (rowbytes > 0x20000000u - addr) {
+        return;
+    }
+    rows = MIN(rows, 1 + (0x20000000u - addr - rowbytes) / stride);
+    if (!rows) {
+        return;
+    }
+
+    p->addr = addr;
+    p->fmt = fmt;
+    p->rgb555 = rgb555;
+    p->key = B2LCD_R(s, B2LCD_KEY(n));
+    p->x = dx;
+    p->y = dy;
+    p->width = MIN(w, pw - dx);
+    p->rows = rows;
+    p->rowbytes = rowbytes;
+    p->stride = stride;
+}
+
+/*
+ * Compare actual source pixels, not descriptor addresses: the firmware can
+ * draw in place or move only the cursor. Copy a changed input once and use
+ * those same bytes for rendering. Never cache MMIO, unmapped memory or RAM
+ * device reads; the generic DMA path must still perform those transactions.
+ */
+static bool book2_lcd_capture(Book2LcdState *s, const Book2LcdScanout *next,
+                              bool *unchanged)
+{
+    MemoryRegionSection section[2] = { 0 };
+    size_t lengths[2] = { 0 };
+    bool usable = false;
+
+    *unchanged = s->scanout_valid &&
+                 !memcmp(&s->scanout, next, sizeof(*next));
+    for (unsigned n = 0; n < 2; n++) {
+        const Book2LcdPlane *p = &next->plane[n];
+
+        if (!p->rows) {
+            continue;
+        }
+        if (p->stride != p->rowbytes) {
+            goto out;
+        }
+        lengths[n] = p->rows * p->rowbytes;
+        section[n] = memory_region_find(get_system_memory(), p->addr,
+                                        lengths[n]);
+        if (!section[n].mr || !memory_region_is_ram(section[n].mr) ||
+            memory_region_is_ram_device(section[n].mr) ||
+            int128_get64(section[n].size) != lengths[n] ||
+            section[n].offset_within_address_space != p->addr) {
+            goto out;
+        }
+    }
+
+    for (unsigned n = 0; n < 2; n++) {
+        if (lengths[n]) {
+            const uint8_t *ram = memory_region_get_ram_ptr(section[n].mr) +
+                                 section[n].offset_within_region;
+            const Book2LcdPlane *old = &s->scanout.plane[n];
+
+            if (s->scanout_capacity[n] < lengths[n]) {
+                s->scanout_pixels[n] = g_realloc(s->scanout_pixels[n],
+                                                 lengths[n]);
+                s->scanout_capacity[n] = lengths[n];
+            }
+            if (!s->scanout_valid || old->rows * old->rowbytes != lengths[n] ||
+                memcmp(s->scanout_pixels[n], ram, lengths[n])) {
+                memcpy(s->scanout_pixels[n], ram, lengths[n]);
+                *unchanged = false;
+            }
+        }
+    }
+    memcpy(&s->scanout, next, sizeof(*next));
+    usable = true;
+
+out:
+    for (unsigned n = 0; n < 2; n++) {
+        if (section[n].mr) {
+            memory_region_unref(section[n].mr);
+        }
+    }
+    s->scanout_valid = usable;
+    return usable;
+}
+
+static void book2_lcd_draw_channel(Book2LcdState *s, const Book2LcdPlane *p,
+                                   DisplaySurface *surf, const uint8_t *pixels)
+{
+    uint32_t osdc = B2LCD_R(s, B2LCD_OSDC);
+    uint32_t ctrl = B2LCD_R(s, B2LCD_CTRL);
+    bool blend = osdc & B2LCD_ALPHAEN;
+    unsigned alpha = blend ? (B2LCD_R(s, B2LCD_ALPHA) & 255) : 255;
+    unsigned fmt = p->fmt;
+    size_t rowbytes = p->rowbytes;
+    const uint32_t *lut = NULL;
+
+    if (!p->rows) {
+        return;
+    }
+    if (fmt == 4 && !p->rgb555 && !(p->key & B2LCD_KEYEN) &&
+        (alpha == 255 || (osdc & B2LCD_ALPHAMD))) {
+        lut = book2_lcd_get_rgb565_lut();
+    }
     if (s->line_capacity < rowbytes) {
         s->line = g_realloc(s->line, rowbytes);
         s->line_capacity = rowbytes;
     }
-    for (y = 0; y < MIN(h, ph - dy); y++) {
+    for (unsigned y = 0; y < p->rows; y++) {
         uint32_t *dst = (uint32_t *)(surface_data(surf) +
-                                   (dy + y) * surface_stride(surf));
-        uint64_t addr = (uint64_t)(d->addr & 0x1fffffff) + y * (uint64_t)stride;
-        if (remaining < rowbytes || addr + rowbytes > 0x20000000ULL ||
-            !book2_lcd_dma_read(addr, s->line, rowbytes)) {
+                                    (p->y + y) * surface_stride(surf)) + p->x;
+        const uint8_t *src = pixels ? pixels + y * rowbytes : s->line;
+        unsigned x;
+
+        if (!pixels && !book2_lcd_dma_read(p->addr + y * (uint64_t)p->stride,
+                                          s->line, rowbytes)) {
             break;
         }
-        remaining -= rowbytes;
         if (ctrl & B2LCD_BEDN) {
             for (x = 0; x < rowbytes; x += 4) {
-                uint32_t v = ldl_le_p(s->line + x);
+                uint32_t v = ldl_le_p(src + x);
                 stl_le_p(s->line + x, bswap32(v));
             }
+            src = s->line;
         }
-        for (x = 0; x < MIN(w, pw - dx); x++) {
+        if (lut) {
+            for (x = 0; x < p->width; x++) {
+                dst[x] = lut[lduw_le_p(src + x * 2)];
+            }
+            continue;
+        }
+        for (x = 0; x < p->width; x++) {
             uint32_t color;
             unsigned pix_alpha = alpha;
 
-            if (fmt == 4 && !rgb555 && !blend) {
-                /* Opaque 16bpp layer: table lookup, no per-pixel work. */
-                dst[dx + x] = book2_lcd_get_rgb565_lut()[
-                    lduw_le_p(s->line + x * 2)];
-                continue;
-            }
-            color = book2_lcd_pixel(s, s->line, x, fmt, rgb555);
+            color = book2_lcd_pixel(s, src, x, fmt, p->rgb555);
 
-            if ((key & (1u << 31)) &&
-                (((color == (key & 0xffffff)) != 0) !=
-                 ((key & (1u << 30)) != 0))) {
+            /* JZ4750 §15.6.1: KEYMD inverts the color-key match. */
+            if ((p->key & B2LCD_KEYEN) &&
+                (color == (p->key & 0xffffff)) != !!(p->key & B2LCD_KEYMD)) {
                 continue;
             }
             if (blend) {
@@ -349,15 +465,14 @@ static void book2_lcd_draw_channel(Book2LcdState *s, unsigned n,
                  * fully transparent and must leave the layer below intact.
                  */
                 if (osdc & B2LCD_ALPHAMD) {
-                    pix_alpha = book2_lcd_pixel_alpha(s, s->line, x, fmt,
-                                                      rgb555, osdc);
+                    pix_alpha = book2_lcd_pixel_alpha(src, x, fmt);
                     if (!pix_alpha) {
                         continue;
                     }
                 }
             }
             if (pix_alpha != 255) {
-                uint32_t old = dst[dx + x];
+                uint32_t old = dst[x];
                 unsigned r = (((color >> 16) & 255) * pix_alpha +
                               ((old >> 16) & 255) * (255 - pix_alpha) + 127) / 255;
                 unsigned g = (((color >> 8) & 255) * pix_alpha +
@@ -367,9 +482,19 @@ static void book2_lcd_draw_channel(Book2LcdState *s, unsigned n,
                 color = (r << 16) | (g << 8) | b;
             }
             /* Native-endian PIXMAN_x8r8g8b8 word. On LE host: B,G,R,X. */
-            dst[dx + x] = color;
+            dst[x] = color;
         }
     }
+}
+
+static bool book2_lcd_opaque_fullscreen(const Book2LcdScanout *s, unsigned n)
+{
+    const Book2LcdPlane *p = &s->plane[n];
+    bool opaque = !(s->osdc & B2LCD_ALPHAEN) ||
+                  ((s->osdc & B2LCD_ALPHAMD) ? p->fmt != 5 : s->alpha == 255);
+
+    return opaque && !(p->key & B2LCD_KEYEN) && !p->x && !p->y &&
+           p->width == s->width && p->rows == s->height;
 }
 
 static bool book2_lcd_gfx_update(void *opaque)
@@ -378,8 +503,10 @@ static bool book2_lcd_gfx_update(void *opaque)
     DisplaySurface *surf;
     unsigned w, h, y;
     uint32_t bg = B2LCD_R(s, B2LCD_BGC) & 0xffffff;
+    Book2LcdScanout next;
     size_t bytes;
-    bool changed = false;
+    unsigned first, last = 0;
+    bool cached, unchanged;
 
     if (!book2_lcd_running(s) || !book2_lcd_geometry(s, &w, &h)) {
         return true;
@@ -389,53 +516,79 @@ static bool book2_lcd_gfx_update(void *opaque)
     if (!surf) {
         return true;
     }
-    /* Only the background needs clearing; the foreground channels paint
-     * over it.  A contiguous surface row makes this a per-row memset. */
-    for (y = 0; y < h; y++) {
-        uint32_t *dst = (uint32_t *)(surface_data(surf) + y * surface_stride(surf));
-        for (unsigned x = 0; x < w; x++) {
-            dst[x] = bg;
+    if (s->scanout_surface != surf) {
+        s->scanout_surface = surf;
+        s->scanout_valid = false;
+        s->frame_snapshot_valid = false;
+    }
+    memset(&next, 0, sizeof(next));
+    next.width = w;
+    next.height = h;
+    next.bg = bg;
+    next.osdc = B2LCD_R(s, B2LCD_OSDC) & (B2LCD_ALPHAEN | B2LCD_ALPHAMD);
+    next.alpha = B2LCD_R(s, B2LCD_ALPHA) & 255;
+    next.endian = B2LCD_R(s, B2LCD_CTRL) & (B2LCD_BEDN | B2LCD_PEDN);
+    for (unsigned n = 0; n < 2; n++) {
+        book2_lcd_plane(s, n, w, h, &next.plane[n]);
+    }
+    if ((next.plane[0].rows && next.plane[0].fmt < 4) ||
+        (next.plane[1].rows && next.plane[1].fmt < 4)) {
+        memcpy(next.palette, s->palette, sizeof(next.palette));
+    }
+    cached = book2_lcd_capture(s, &next, &unchanged);
+    if (cached && unchanged) {
+        return true;
+    }
+
+    if (!cached || !book2_lcd_opaque_fullscreen(&next, next.plane[1].rows != 0)) {
+        for (y = 0; y < h; y++) {
+            uint32_t *dst = (uint32_t *)(surface_data(surf) +
+                                         y * surface_stride(surf));
+            for (unsigned x = 0; x < w; x++) {
+                dst[x] = bg;
+            }
         }
     }
     /* Z-order follows the hardware: FG1 is the full-screen primary plane,
      * FG0 is the overlay that carries the mouse cursor.  Painting FG0 first
      * would let the opaque FG1 frame erase it. */
-    book2_lcd_draw_channel(s, 1, surf, w, h);
-    book2_lcd_draw_channel(s, 0, surf, w, h);
+    book2_lcd_draw_channel(s, &next.plane[1], surf,
+                           cached ? s->scanout_pixels[1] : NULL);
+    book2_lcd_draw_channel(s, &next.plane[0], surf,
+                           cached ? s->scanout_pixels[0] : NULL);
 
-    /*
-     * The guest composes a complete frame every refresh period.  Pushing an
-     * unchanged frame to the UI forces a full host texture upload for
-     * nothing, which is what makes an otherwise static desktop expensive.
-     * Compare against the previous composition and only publish differences.
-     */
+    /* Notify the display only about rows changed by the composition. */
     bytes = (size_t)w * h * sizeof(uint32_t);
     if (s->frame_snapshot_size != bytes) {
         s->frame_snapshot = g_realloc(s->frame_snapshot, bytes);
         s->frame_snapshot_size = bytes;
         s->frame_snapshot_valid = false;
     }
+    first = h;
     for (y = 0; y < h; y++) {
         const void *src = surface_data(surf) + y * surface_stride(surf);
         void *old = (uint8_t *)s->frame_snapshot + (size_t)y * w * sizeof(uint32_t);
 
         if (!s->frame_snapshot_valid || memcmp(src, old, w * sizeof(uint32_t))) {
             memcpy(old, src, w * sizeof(uint32_t));
-            changed = true;
+            first = MIN(first, y);
+            last = y;
         }
     }
-    if (!changed) {
-        return true;
-    }
     s->frame_snapshot_valid = true;
-    qemu_console_update_full(s->con);
+    if (first < h) {
+        qemu_console_update(s->con, 0, first, w, last - first + 1);
+    }
     /* UI refresh / QMP screendump must not advance DMA or raise IRQs. */
     return true;
 }
 
 static void book2_lcd_invalidate(void *opaque)
 {
-    /* gfx_update always repaints, including a synchronous QMP screendump. */
+    Book2LcdState *s = opaque;
+
+    s->scanout_valid = false;
+    s->frame_snapshot_valid = false;
 }
 
 static void book2_lcd_frame_tick(void *opaque)
@@ -554,6 +707,7 @@ static void book2_lcd_reset(DeviceState *dev)
     memset(s->palette, 0, sizeof(s->palette));
     s->irq_frame_flags = 0;
     s->frame_snapshot_valid = false;
+    s->scanout_valid = false;
     B2LCD_R(s, B2LCD_OSDS) = 1;
     qemu_set_irq(s->irq, 0);
 }
@@ -579,6 +733,8 @@ static void book2_lcd_finalize(Object *obj)
     }
     g_free(s->line);
     g_free(s->frame_snapshot);
+    g_free(s->scanout_pixels[0]);
+    g_free(s->scanout_pixels[1]);
 }
 
 static void book2_lcd_class_init(ObjectClass *oc, const void *data)

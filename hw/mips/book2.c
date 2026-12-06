@@ -138,12 +138,12 @@
 #include "msc.inc.c"
 
 /* ------------------------------------------------------------------ */
-/* INTC 鈥?JZ4750 interrupt controller                                  */
-/*   ISR(+0x00): highest-priority pending source number                 */
-/*   IMR(+0x04): mask bits (1 = masked/disabled)                        */
-/*   IMSR(+0x08): write-1 sets mask                                     */
-/*   IMCR(+0x0c): write-1 clears mask (enables)                         */
-/*   IPR(+0x10): pending bitmap (read)                                  */
+/* INTC: JZ4750 interrupt controller (Programming Manual, section 11)   */
+/*   ICSR  (+0x00): raw interrupt source bitmap (read-only)             */
+/*   ICMR  (+0x04): mask bitmap (1 = masked/disabled)                   */
+/*   ICMSR (+0x08): write-1 sets mask bits                              */
+/*   ICMCR (+0x0c): write-1 clears mask bits                            */
+/*   ICPR  (+0x10): unmasked interrupt source bitmap (read-only)        */
 
 #define TYPE_BOOK2_INTC "book2-intc"
 OBJECT_DECLARE_SIMPLE_TYPE(Book2IntcState, BOOK2_INTC)
@@ -185,11 +185,11 @@ static uint64_t book2_intc_read(void *opaque, hwaddr addr, unsigned size)
     Book2IntcState *s = opaque;
 
     switch (addr) {
-    case 0x00:                            /* ISR: raw source bitmap */
+    case 0x00:                            /* ICSR */
         return s->pending;
-    case 0x04:                            /* IMR */
+    case 0x04:                            /* ICMR */
         return s->imask;
-    case 0x10:                            /* IPR: unmasked pending */
+    case 0x10:                            /* ICPR */
         return s->pending & ~s->imask;
     default:
         return 0;
@@ -202,13 +202,13 @@ static void book2_intc_write(void *opaque, hwaddr addr, uint64_t val,
     Book2IntcState *s = opaque;
 
     switch (addr) {
-    case 0x04:                            /* direct IMR write */
+    case 0x04:                            /* direct ICMR write */
         s->imask = (uint32_t)val;
         break;
-    case 0x08:                            /* IMSR: set mask bits */
+    case 0x08:                            /* ICMSR: set mask bits */
         s->imask |= (uint32_t)val;
         break;
-    case 0x0c:                            /* IMCR: clear mask bits */
+    case 0x0c:                            /* ICMCR: clear mask bits */
         s->imask &= ~(uint32_t)val;
         break;
     default:
@@ -231,14 +231,8 @@ static void book2_intc_realize(DeviceState *dev, Error **errp)
 {
     Book2IntcState *s = BOOK2_INTC(dev);
 
-    /*
-     * JZ4750 INTC reset state: IMR = 0 (all lines open) per the manual,
-     * but the firmware rewrites the full mask early in its init (the
-     * runtime value 0x4097F9FF leaves RTC/SADC/UDC/TCU/GPIOx/LCD open).
-     * Model the reset as all-open to match silicon; the firmware's own
-     * write then restores its preferred mask.
-     */
-    s->imask = 0x00000000u;
+    /* Table 11-1: all interrupt sources are masked at reset. */
+    s->imask = UINT32_MAX;
 
     memory_region_init_io(&s->iomem, OBJECT(dev), &book2_intc_ops, s,
                           "book2-intc", 0x1000);
@@ -250,7 +244,8 @@ static void book2_intc_realize(DeviceState *dev, Error **errp)
 static void book2_intc_reset(DeviceState *dev)
 {
     Book2IntcState *s = BOOK2_INTC(dev);
-    s->imask = 0;
+
+    s->imask = UINT32_MAX;
     s->pending = 0;
     book2_intc_update(s);
 }
