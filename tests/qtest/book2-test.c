@@ -320,11 +320,14 @@ static void test_lcd(Book2Test *s, const void *opaque)
     qtest_clock_step(qts, 20000000);
     lcd_check_frame(qts, ppm, expected);
 
-    /* The descriptor and frame addresses stay fixed as the guest draws. */
-    qtest_writew(qts, DATA_FG0 + 2, 0xffff);
+    /* Change only the second row without moving or reloading either plane. */
     qtest_writew(qts, DATA_FG1 + ROW_BYTES, 0x07e0);
-    expected[1] = WHITE;
     expected[PANEL_WIDTH] = GREEN;
+    lcd_check_frame(qts, ppm, expected);
+
+    /* The descriptor and frame addresses stay fixed as FG0 changes, too. */
+    qtest_writew(qts, DATA_FG0 + 2, 0xffff);
+    expected[1] = WHITE;
     lcd_check_frame(qts, ppm, expected);
 
     /* KEYMD=0 hides only red; KEYMD=1 hides only non-red overlay pixels. */

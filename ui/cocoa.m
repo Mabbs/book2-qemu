@@ -64,8 +64,6 @@
 #define COCOA_DEBUG(...)  ((void) 0)
 #endif
 
-#define cgrect(nsrect) (*(CGRect *)&(nsrect))
-
 #define UC_CTRL_KEY "\xe2\x8c\x83"
 #define UC_ALT_KEY "\xe2\x8c\xa5"
 
@@ -188,6 +186,8 @@ static void handleAnyDeviceErrors(Error * err)
      */
     BOOL isMouseGrabbed;
     BOOL isAbsoluteEnabled;
+    bool haveRelativeMousePosition;
+    NSPoint relativeMousePosition;
     CFMachPortRef eventsTap;
     CGColorSpaceRef colorspace;
     CALayer *cursorLayer;
@@ -426,24 +426,13 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
             0, //interpolate
             kCGRenderingIntentDefault //intent
         );
-        // selective drawing code (draws only dirty rectangles) (OS X >= 10.4)
-        const NSRect *rectList;
-        NSInteger rectCount;
-        int i;
-        CGImageRef clipImageRef;
-        CGRect clipRect;
-
-        [self getRectsBeingDrawn:&rectList count:&rectCount];
-        for (i = 0; i < rectCount; i++) {
-            clipRect = rectList[i];
-            clipRect.origin.y = (float)h - (clipRect.origin.y + clipRect.size.height);
-            clipImageRef = CGImageCreateWithImageInRect(
-                                                        imageRef,
-                                                        clipRect
-                                                        );
-            CGContextDrawImage (viewContextRef, cgrect(rectList[i]), clipImageRef);
-            CGImageRelease (clipImageRef);
-        }
+        /*
+         * AppKit clips drawing to the dirty region. Use the same image
+         * mapping for full and partial redraws, since cropping the source
+         * rounds fractional dirty rectangles to whole pixels.
+         */
+        CGContextDrawImage(viewContextRef, NSRectToCGRect([self bounds]),
+                           imageRef);
         CGImageRelease (imageRef);
         CGDataProviderRelease(dataProviderRef);
     }
@@ -976,9 +965,24 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
             /* Note that the origin for Cocoa mouse coords is bottom left, not top left. */
             qemu_input_queue_abs(dcl.con, INPUT_AXIS_X, p.x * d, 0, screen.width);
             qemu_input_queue_abs(dcl.con, INPUT_AXIS_Y, screen.height - p.y * d, 0, screen.height);
-        } else {
+        } else if (cursor_hide) {
             qemu_input_queue_rel(dcl.con, INPUT_AXIS_X, [event deltaX]);
             qemu_input_queue_rel(dcl.con, INPUT_AXIS_Y, [event deltaY]);
+        } else {
+            /*
+             * With the host pointer attached, derive relative motion from
+             * its position. Some event sources omit the relative deltas.
+             */
+            NSPoint p = [event locationInWindow];
+
+            if (haveRelativeMousePosition) {
+                qemu_input_queue_rel(dcl.con, INPUT_AXIS_X,
+                    (int)round(p.x) - (int)round(relativeMousePosition.x));
+                qemu_input_queue_rel(dcl.con, INPUT_AXIS_Y,
+                    (int)round(relativeMousePosition.y) - (int)round(p.y));
+            }
+            relativeMousePosition = p;
+            haveRelativeMousePosition = true;
         }
 
         qemu_input_event_sync();
@@ -987,6 +991,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
 - (void) mouseExited:(NSEvent *)event
 {
+    haveRelativeMousePosition = false;
     if (isAbsoluteEnabled && isMouseGrabbed) {
         [self ungrabMouse];
     }
@@ -994,6 +999,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
 - (void) mouseEntered:(NSEvent *)event
 {
+    haveRelativeMousePosition = false;
     if (isAbsoluteEnabled && !isMouseGrabbed) {
         [self grabMouse];
     }
@@ -1062,7 +1068,10 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     else
         [[self window] setTitle:@"QEMU - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)"];
     [self hideCursor];
-    CGAssociateMouseAndMouseCursorPosition(isAbsoluteEnabled);
+    if (cursor_hide && !isAbsoluteEnabled) {
+        CGAssociateMouseAndMouseCursorPosition(FALSE);
+    }
+    haveRelativeMousePosition = false;
     isMouseGrabbed = TRUE; // while isMouseGrabbed = TRUE, QemuCocoaApp sends all events to [cocoaView handleEvent:]
 }
 
@@ -1075,7 +1084,10 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     else
         [[self window] setTitle:@"QEMU"];
     [self unhideCursor];
-    CGAssociateMouseAndMouseCursorPosition(TRUE);
+    if (cursor_hide) {
+        CGAssociateMouseAndMouseCursorPosition(TRUE);
+    }
+    haveRelativeMousePosition = false;
     isMouseGrabbed = FALSE;
     [self raiseAllButtons];
 }
@@ -1094,8 +1106,8 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     if (isMouseGrabbed) {
         if (isAbsoluteEnabled) {
             [self ungrabMouse];
-        } else {
-            CGAssociateMouseAndMouseCursorPosition(isAbsoluteEnabled);
+        } else if (cursor_hide) {
+            CGAssociateMouseAndMouseCursorPosition(FALSE);
         }
     }
 }
